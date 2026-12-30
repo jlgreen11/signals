@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
 
 
@@ -57,3 +58,7 @@ class Broker(ABC):
 
     @abstractmethod
     def get_quote(self, symbol: str) -> Quote: ...
+
+    def get_open_dates(self) -> dict[str, datetime]:
+        """When each open position was bought, by symbol. Leaves out what the broker can't tell."""
+        return {}

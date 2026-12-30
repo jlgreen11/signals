@@ -190,7 +190,9 @@ def auto_trade(
 
     _set_alpaca_keys(account)
     engine, _store, _overlay = _make_engine(capital, account)
-    runner = PaperTradeRunner(engine=engine, initial_capital=capital, broker="alpaca")
+    runner = PaperTradeRunner(
+        engine=engine, initial_capital=capital, broker="alpaca", account=account
+    )
     result = runner.execute_daily()
 
     console.print(result["report"]["report_text"])

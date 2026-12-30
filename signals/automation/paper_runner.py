@@ -32,6 +32,10 @@ class PaperTradeRunner:
       - "alpaca": Alpaca Trading API (paper or live). Positions, fills,
         and P&L are tracked by Alpaca's servers — no local persistence
         needed. Requires ALPACA_API_KEY + ALPACA_SECRET_KEY env vars.
+
+    Several accounts can share one database. Purchase dates, the last rebalance, trades and equity
+    are kept per `account`: until December 2026 they were shared, so each account deleted the
+    other's purchase dates and no position ever reached its sell date.
     """
 
     def __init__(
@@ -40,7 +44,11 @@ class PaperTradeRunner:
         initial_capital: float = 100_000.0,
         broker: str = "paper",
         db_path: str | Path | None = None,
+        account: str | None = None,
     ) -> None:
+        if broker == "alpaca" and not account:
+            raise ValueError("Name the Alpaca account, so its records stay separate from the others.")
+        self.account = account or "local"
         self.engine = engine
         self.initial_capital = initial_capital
         self.broker_type = broker
@@ -117,14 +125,22 @@ class PaperTradeRunner:
         """)
         # Fixed-hold entry tracking. Matches canonical backtest behavior:
         # each position has a fixed entry_date and exits after hold_days.
+        # Replaces paper_entries, which had no account and so can't be trusted.
         conn.execute("""
-            CREATE TABLE IF NOT EXISTS paper_entries (
-                ticker TEXT PRIMARY KEY,
+            CREATE TABLE IF NOT EXISTS account_entries (
+                account TEXT NOT NULL,
+                ticker TEXT NOT NULL,
                 entry_date TEXT NOT NULL,
                 entry_price REAL NOT NULL,
-                sector TEXT
+                sector TEXT,
+                PRIMARY KEY (account, ticker)
             )
         """)
+        # Rows from before this column keep an empty account: nobody recorded whose they were.
+        for table in ("paper_trades", "paper_equity"):
+            columns = [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
+            if "account" not in columns:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN account TEXT")
         conn.commit()
         conn.close()
 
@@ -132,12 +148,16 @@ class PaperTradeRunner:
     # Entry tracking (per-position entry_date for fixed-hold logic)
     # ------------------------------------------------------------------
 
-    def _record_entry(self, ticker: str, entry_price: float, sector: str = "Unknown") -> None:
-        """Record the entry date for a new position."""
+    def _record_entry(
+        self, ticker: str, entry_price: float, sector: str = "Unknown",
+        entry_date: datetime | None = None,
+    ) -> None:
+        """Record when a position was bought (now, unless a date is given)."""
         conn = sqlite3.connect(self._db_path)
         conn.execute(
-            "INSERT OR REPLACE INTO paper_entries (ticker, entry_date, entry_price, sector) VALUES (?, ?, ?, ?)",
-            (ticker, datetime.now(tz=UTC).isoformat(), entry_price, sector),
+            "INSERT OR REPLACE INTO account_entries (account, ticker, entry_date, entry_price, sector) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (self.account, ticker, (entry_date or datetime.now(tz=UTC)).isoformat(), entry_price, sector),
         )
         conn.commit()
         conn.close()
@@ -145,7 +165,9 @@ class PaperTradeRunner:
     def _delete_entry(self, ticker: str) -> None:
         """Remove the entry record when a position is closed."""
         conn = sqlite3.connect(self._db_path)
-        conn.execute("DELETE FROM paper_entries WHERE ticker = ?", (ticker,))
+        conn.execute(
+            "DELETE FROM account_entries WHERE account = ? AND ticker = ?", (self.account, ticker)
+        )
         conn.commit()
         conn.close()
 
@@ -154,7 +176,8 @@ class PaperTradeRunner:
         conn = sqlite3.connect(self._db_path)
         try:
             rows = conn.execute(
-                "SELECT ticker, entry_date, entry_price, sector FROM paper_entries"
+                "SELECT ticker, entry_date, entry_price, sector FROM account_entries WHERE account = ?",
+                (self.account,),
             ).fetchall()
         finally:
             conn.close()
@@ -176,22 +199,26 @@ class PaperTradeRunner:
         return days
 
     def _reconcile_entries(self) -> None:
-        """Sync paper_entries with actual broker positions.
+        """Sync this account's entries with its actual broker positions.
 
-        - Positions in broker but not in entries -> insert with entry_date=now.
-          (Used when an external process opened a position, or on first run
-          with pre-existing positions.)
         - Entries in table but not in broker -> delete.
+        - Positions in broker but not in entries -> insert with the date the broker says they were
+          bought. (Happens on the first run with existing positions, when something else opened a
+          position, or when a ticker changed.)
         """
-        held = {p.symbol for p in self._broker.get_positions()}
+        positions = self._broker.get_positions()
         tracked = set(self._get_entries().keys())
-        # Orphaned entries: position closed externally
-        for ticker in tracked - held:
+        # Orphaned entries: position closed externally, or its ticker changed
+        for ticker in tracked - {p.symbol for p in positions}:
             self._delete_entry(ticker)
-        # Untracked positions: record entry_date=now as best effort
-        for pos in self._broker.get_positions():
-            if pos.symbol not in tracked:
-                self._record_entry(pos.symbol, pos.avg_price)
+        untracked = [p for p in positions if p.symbol not in tracked]
+        if not untracked:
+            return
+        bought = self._broker.get_open_dates()
+        for pos in untracked:
+            if pos.symbol not in bought:
+                log.warning("%s: no purchase date for %s, so its hold starts today", self.account, pos.symbol)
+            self._record_entry(pos.symbol, pos.avg_price, entry_date=bought.get(pos.symbol))
 
     def _save_state(self) -> None:
         """Persist current positions and cash to SQLite."""
@@ -265,10 +292,10 @@ class PaperTradeRunner:
         """Append a single trade to the persistent log."""
         conn = sqlite3.connect(self._db_path)
         conn.execute(
-            "INSERT INTO paper_trades (timestamp, ticker, action, shares, price, notional) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO paper_trades (timestamp, ticker, action, shares, price, notional, account) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (trade["timestamp"], trade["ticker"], trade["action"],
-             trade["shares"], trade["price"], trade["notional"]),
+             trade["shares"], trade["price"], trade["notional"], self.account),
         )
         conn.commit()
         conn.close()
@@ -277,10 +304,10 @@ class PaperTradeRunner:
         """Append a daily equity record."""
         conn = sqlite3.connect(self._db_path)
         conn.execute(
-            "INSERT INTO paper_equity (timestamp, date, equity, cash, n_positions, n_trades) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO paper_equity (timestamp, date, equity, cash, n_positions, n_trades, account) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (record["timestamp"], record["date"], record["equity"],
-             record["cash"], record["n_positions"], record["n_trades"]),
+             record["cash"], record["n_positions"], record["n_trades"], self.account),
         )
         conn.commit()
         conn.close()
@@ -307,14 +334,15 @@ class PaperTradeRunner:
     def _get_trading_days_since_last_rebalance(self) -> int:
         """Count equity-calendar trading days since the last rebalance.
 
-        Uses paper_state table key 'last_rebalance_date'. Returns a
+        Uses this account's 'last_rebalance_date' in paper_state. Returns a
         large number (999) if no rebalance has ever been recorded,
         which forces the first run to trade immediately.
         """
         conn = sqlite3.connect(self._db_path)
         try:
             row = conn.execute(
-                "SELECT value FROM paper_state WHERE key = 'last_rebalance_date'"
+                "SELECT value FROM paper_state WHERE key = ?",
+                (f"last_rebalance_date:{self.account}",),
             ).fetchone()
             if not row:
                 return 999  # never rebalanced → trade immediately
@@ -339,7 +367,7 @@ class PaperTradeRunner:
         conn = sqlite3.connect(self._db_path)
         conn.execute(
             "INSERT OR REPLACE INTO paper_state (key, value) VALUES (?, ?)",
-            ("last_rebalance_date", datetime.now(tz=UTC).isoformat()),
+            (f"last_rebalance_date:{self.account}", datetime.now(tz=UTC).isoformat()),
         )
         conn.commit()
         conn.close()

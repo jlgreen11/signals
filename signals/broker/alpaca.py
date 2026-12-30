@@ -40,6 +40,7 @@ from __future__ import annotations
 import os
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 
 from signals.broker.base import (
     Broker,
@@ -157,6 +158,59 @@ class AlpacaBroker(Broker):
             )
             for p in positions
         ]
+
+    def get_open_dates(self) -> dict[str, datetime]:
+        """When each open position was bought, worked out from the account's filled orders.
+
+        A holding starts with the first buy after it was last at zero. Orders are matched on
+        Alpaca's asset id, because tickers change: EchoStar went from SATS to ECHO in 2026, and
+        SATS now belongs to another company. The id can change too (Carnival reorganized in 2026
+        and kept its ticker), so the ticker is the fallback, but only for a holding whose old id
+        isn't one of today's positions.
+        """
+        if not self.live:
+            return {}
+        self._ensure_client()
+        opened: dict = {}  # asset id -> [shares held, date bought, ticker at the time]
+        for order in sorted(self._filled_orders(), key=lambda o: o.filled_at):
+            holding = opened.setdefault(order.asset_id, [0.0, None, order.symbol])
+            bought = order.side.value.lower() == "buy"
+            if bought and holding[0] <= 1e-6:
+                holding[1] = order.filled_at
+            holding[0] = max(0.0, holding[0] + float(order.filled_qty) * (1 if bought else -1))
+        opened = {asset: h for asset, h in opened.items() if h[0] > 1e-6}
+
+        positions = self._client.get_all_positions()  # type: ignore[union-attr]
+        held_assets = {p.asset_id for p in positions}
+        by_ticker = {h[2]: h for asset, h in opened.items() if asset not in held_assets}
+        dates = {}
+        for p in positions:
+            holding = opened.get(p.asset_id) or by_ticker.get(p.symbol)
+            if holding:
+                dates[p.symbol] = holding[1]
+        return dates
+
+    def _filled_orders(self) -> list:
+        """Every order that filled at least partly, however long the history is."""
+        from alpaca.common.enums import Sort
+        from alpaca.trading.enums import QueryOrderStatus
+        from alpaca.trading.requests import GetOrdersRequest
+
+        page_size = 500  # the most Alpaca returns at once
+        orders: dict = {}
+        after = None
+        while True:
+            page = self._client.get_orders(  # type: ignore[union-attr]
+                filter=GetOrdersRequest(
+                    status=QueryOrderStatus.ALL, limit=page_size, direction=Sort.ASC, after=after
+                )
+            )
+            new = [o for o in page if o.id not in orders]
+            orders.update((o.id, o) for o in new)
+            if len(page) < page_size or not new:
+                break
+            after = page[-1].submitted_at
+        return [o for o in orders.values() if o.filled_at and float(o.filled_qty or 0) > 0]
 
     def get_quote(self, symbol: str) -> Quote:
         """Fetch a realtime quote. In dry-run, returns a synthetic quote
